@@ -545,8 +545,8 @@ check_os() {
   [ -e "/usr/share/debootstrap/scripts/${BRANCH}" ] \
     || fail "debootstrap has no script for: ${BRANCH}. Need to use a newer debootstrap"
 
-  [ -e "/usr/share/keyrings/kali-archive-keyring.gpg" ] \
-    || fail "Missing /usr/share/keyrings/kali-archive-keyring.gpg (See: ./README.md -> Build From The Host (Debian-based, non-Kali))"
+  [ -e "/usr/share/keyrings/kali-archive-keyring.pgp" ] \
+    || fail "Missing /usr/share/keyrings/kali-archive-keyring.pgp (See: ./README.md -> Build From The Host (Debian-based, non-Kali))"
 }
 
 ## valid_hostname <name> - check name is letters/digits/hyphens, no leading/trailing hyphen
