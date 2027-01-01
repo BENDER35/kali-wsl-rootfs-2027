@@ -12,7 +12,8 @@
 #
 
 set -euEo pipefail
-trap 'cleanup' INT TERM
+trap 'echo "ERROR: ${BASH_SOURCE[0]}:${LINENO} (status ${?})" >&2' ERR
+trap 'cleanup' EXIT INT TERM
 
 cd "$( dirname "$( readlink -f "${BASH_SOURCE[0]}" )" )"
 
@@ -27,6 +28,8 @@ FORCE=0
 IMAGE="${IMAGE:-kali-build/kali-wsl-rootfs}"
 OPTS=()
 SUDO=()
+DRY_RUN=0
+NO_NETWORK_HOST="${NO_NETWORK_HOST:-false}"
 
 # - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
@@ -35,18 +38,22 @@ SUDO=()
 #
 
 ## Output bold only if both stdout/stderr are opened on a terminal
-if [ -t 1 ] && [ -t 2 ]; then
-  b() { tput bold; echo -n "${*}"; tput sgr0; }
+if [ -t 1 ] && [ -t 2 ] && command -v tput >/dev/null 2>&1; then
+  b() { tput bold 2>/dev/null || true; printf '%s' "${*}"; tput sgr0 2>/dev/null || true; }
 else
-  b() { echo -n "${*}"; }
+  b() { printf '%s' "${*}"; }
 fi
 
 point() { echo " * ${*}"; }
 warn()  { echo "WARNING: ${*}" 1>&2; }
 fail()  { echo "ERROR: ${*}"   1>&2; exit 1; }
 
+require_arg() {
+  [ -n "${2:-}" ] || fail "Option ${1} requires an argument";
+}
+
 vexec() { b "$ ${*}"; echo; exec "${@}"; }   # Last program in this script should use exec
-vrun()  { b "$ ${*}"; echo;      "${@}" <&0 & child_pid=${!}; wait "${child_pid}"; }   # Backgrounded + waited on (rather than a plain foreground call) so cleanup() can kill it if we're interrupted
+vrun()  { b "$ ${*}"; echo;      "${@}" <&0 & child_pid=${!}; local _rc=0; wait "${child_pid}" || _rc=${?}; return "${_rc}"; }   # Backgrounded + waited on (rather than a plain foreground call) so cleanup() can kill it if we're interrupted
 
 ## Kill vrun()
 cleanup() { [ -n "${child_pid:-}" ] && kill -TERM "${child_pid}" 2>/dev/null; return 0; }
@@ -163,34 +170,45 @@ _passthrough=()
 while [ $# -gt 0 ]; do
   case "${1}" in
     --force)  FORCE=1;                shift ;;
+    --dry-run|-n)
+              DRY_RUN=1; _passthrough+=("${1}"); shift ;;
+    -h|--help)
+              exec ./build.sh --help ;;
     ## Consumed, not forwarded - the --volume below needs OUT_DIR, and it must be absolute
     -o|--output)
-              OUT_DIR="$( realpath -m -- "${2:-}" )"; shift 2 ;;
+              require_arg "${1}" "${2:-}"
+              OUT_DIR="$( realpath -m -- "${2}" )"; shift 2 ;;
     --output=*)
+              require_arg "--output" "${1#*=}"
               OUT_DIR="$( realpath -m -- "${1#*=}" )"; shift ;;
+    --)       shift; _passthrough+=( "--" "$@" ); break ;;
     *)        _passthrough+=("${1}"); shift ;;
   esac
 done
 set -- "${_passthrough[@]}"
 unset _passthrough
 
-if command -v podman >/dev/null 2>&1 && \
-  { [ -z "${CONTAINER}" ] || [ "${CONTAINER}" == "podman" ]; }; then
-  CONTAINER=podman
+if [ "${DRY_RUN}" -eq 0 ]; then
+  if command -v podman >/dev/null 2>&1 && \
+    { [ -z "${CONTAINER}" ] || [ "${CONTAINER}" == "podman" ]; }; then
+    CONTAINER=podman
 
-  ## We don't want stdout in the journal
-  OPTS+=( --log-driver none )
-elif command -v docker >/dev/null 2>&1 && \
-  { [ -z "${CONTAINER}" ] || [ "${CONTAINER}" == "docker" ]; }; then
-  CONTAINER=docker
-else
-  if [ -z "${CONTAINER}" ]; then
-    fail "No container engine detected, aborting"
-  elif [ "${CONTAINER}" = "podman" ] || [ "${CONTAINER}" = "docker" ]; then
-    fail "Requested container engine is not installed: ${CONTAINER}"
+    ## We don't want stdout in the journal
+    OPTS+=( --log-driver none )
+  elif command -v docker >/dev/null 2>&1 && \
+    { [ -z "${CONTAINER}" ] || [ "${CONTAINER}" == "docker" ]; }; then
+    CONTAINER=docker
   else
-    fail "Unknown CONTAINER value: ${CONTAINER}"
+    if [ -z "${CONTAINER}" ]; then
+      fail "No container engine detected, aborting"
+    elif [ "${CONTAINER}" = "podman" ] || [ "${CONTAINER}" = "docker" ]; then
+      fail "Requested container engine is not installed: ${CONTAINER}"
+    else
+      fail "Unknown CONTAINER value: ${CONTAINER}"
+    fi
   fi
+else
+  CONTAINER="${CONTAINER:-podman}"
 fi
 
 ## Permissions & security
@@ -258,8 +276,6 @@ OPTS+=(
 OPTS+=(
   --rm
 
-  --network host   # Needed to reach detect_apt_caching_proxy()'s proxy, or a LAN --mirror   # podman will not build without it, docker builds but the artifact differs
-
   --volume "${PWD}:/build"   # Will not build without it: --workdir /build is empty and the entrypoint is not found   # Alt: ${PWD}:/srv or ${PWD}:/recipes   # Alt: --mount type=bind,source=${PWD},destination=/recipes
   --workdir /build
 
@@ -267,6 +283,10 @@ OPTS+=(
   --env "HOST_UID=${SUDO_UID:-$( id -u )}"
   --env "HOST_GID=${SUDO_GID:-$( id -g )}"
 )
+
+if [ "${NO_NETWORK_HOST}" != "true" ]; then
+  OPTS+=( --network host )   # Needed to reach detect_apt_caching_proxy()'s proxy, or a LAN --mirror   # podman will not build without it, docker builds but the artifact differs
+fi
 
 ## If stdin is an option, use tty
 if [ -t 0 ]; then
@@ -301,11 +321,27 @@ if [ -n "${DEBUG:-}" ]; then
   )
 fi
 
+## Pass through proxy configuration (useful for apt caching / corporate proxies)
+for _v in http_proxy https_proxy ftp_proxy no_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY NO_PROXY; do
+  if [ -n "${!_v:-}" ]; then
+    OPTS+=( --env "${_v}=${!_v}" )
+  fi
+done
+unset _v
+
 # - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
 #
 ## Build
 #
+
+if [ "${DRY_RUN}" -eq 1 ]; then
+  point "Dry-run (container wrapper): would run ${CONTAINER:-auto-detect} image ${IMAGE}"
+  point "Host mounts: ${PWD}:/build${OUT_DIR:+, ${OUT_DIR}:${OUT_DIR}}${SCRATCHPAD_DIR:+, ${SCRATCHPAD_DIR}:${SCRATCHPAD_DIR}}"
+  [ -n "${OUT_DIR:-}" ] && export OUT_DIR
+  [ -n "${SCRATCHPAD_DIR:-}" ] && export SCRATCHPAD_DIR
+  exec ./build.sh "${@}"
+fi
 
 rootless_sudo
 

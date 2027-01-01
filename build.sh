@@ -24,7 +24,7 @@
 
 set -euEo pipefail
 trap 'echo "ERROR: ${BASH_SOURCE[0]}:${LINENO} (status ${?})" >&2' ERR
-trap 'cleanup_perms' EXIT   # cleanup_chroot() gets added in at times
+trap 'cleanup_scratchpad_on_exit; cleanup_perms' EXIT   # cleanup_chroot() gets added in at times
 trap 'cleanup_ps' INT TERM
 
 cd "$( dirname "$( readlink -f "${BASH_SOURCE[0]}" )" )"
@@ -42,6 +42,7 @@ DEFAULT_BUILD_MIRROR="http://http.kali.org/kali"
 DEFAULT_DESKTOP="none"
 DEFAULT_KALI_HOSTNAME="kali"
 DEFAULT_KEEP="false"
+DEFAULT_NO_PROXY="false"
 DEFAULT_OUT_DIR="${PWD}/output"
 DEFAULT_PACKAGES=
 DEFAULT_TOOLSET="none"   # The value "default" depends on ${DESKTOP}  See: default_toolset()
@@ -54,15 +55,19 @@ DESKTOP="${DESKTOP:-$DEFAULT_DESKTOP}"
 HOST_ARCH=$( dpkg --print-architecture 2>/dev/null || true )   # Alt: $( uname -m )
 KALI_HOSTNAME="${KALI_HOSTNAME:-$DEFAULT_KALI_HOSTNAME}"
 KEEP="${KEEP:-$DEFAULT_KEEP}"
+NO_PROXY="${NO_PROXY:-$DEFAULT_NO_PROXY}"
 OUT_DIR="${OUT_DIR:-$DEFAULT_OUT_DIR}"
 OUT_FILENAME=
 PACKAGES="${PACKAGES:-$DEFAULT_PACKAGES}"
 PLATFORM="rootfs"
 PROJECT="WSL"
 PROMPT="#"
-SCRATCHPAD_DIR="${SCRATCHPAD_DIR:-$( mktemp -d )}"   # Build working directory. Becomes the chroot's "/"
+SCRATCHPAD_DIR="${SCRATCHPAD_DIR:-}"   # Build working directory. Becomes the chroot's "/" (created later unless pre-set)
+SCRATCHPAD_CREATED="false"
 TOOLSET="${TOOLSET:-$DEFAULT_TOOLSET}"
 VERSION="${VERSION:-}"   # Its default value depends on ${BRANCH}  See: default_version()
+DRY_RUN="${DRY_RUN:-false}"
+START_TIME=$( date +%s )
 
 ## Apt caching proxies to auto-detect
 KNOWN_CACHING_PROXIES="\
@@ -96,9 +101,12 @@ Build options:
                                Supported: ${SUPPORTED_BRANCHES}
   -k, --keep                   Keep intermediary build artifacts
   -m, --mirror URL             Mirror used to build the ${PLATFORM} (default: $( b "${DEFAULT_BUILD_MIRROR}" ))
+      --no-proxy               Disable automatic apt caching proxy detection
+  -n, --dry-run                Show resolved configuration and exit (no build)
   -o, --output DIR             Output directory (default: $( b "${DEFAULT_OUT_DIR}" ))
   -x, --version VERSION        What to name the ${PLATFORM} release as (default: $( b "$( default_version )" ))
   -h, --help                   Show this help and exit
+      --                       End of options
 
 ${PROJECT} options:
   -D, --desktop DESKTOP        Desktop environment installed in the ${PLATFORM} (default: $( b "${DEFAULT_DESKTOP}" ))
@@ -111,10 +119,13 @@ ${PROJECT} options:
 Apt caching proxy:
   Auto-detected: localhost:3142 (apt-cacher-ng), localhost:8000 (squid-deb-proxy).
   If detected and http_proxy is not set, http_proxy is exported automatically.
+  Use --no-proxy (or NO_PROXY=true) to disable detection.
 
 Supported environment variables:
   http_proxy  HTTP proxy URL, see README.md for details
   DEBUG       Print extra debug output
+  DRY_RUN     Show resolved configuration and exit (true/false)
+  NO_PROXY    Disable automatic proxy detection (true/false)
   Any --flag value can be pre-set via its env var (e.g. ARCH, BUILD_MIRROR, OUT_DIR)
 
 Examples:
@@ -126,10 +137,10 @@ EOF
 }
 
 ## b <text> - bold-wrap text if writing to a TTY, else pass through
-if [ -t 1 ] && [ -t 2 ]; then
-  b() { tput bold; echo -n "${*}"; tput sgr0; }
+if [ -t 1 ] && [ -t 2 ] && command -v tput >/dev/null 2>&1; then
+  b() { tput bold 2>/dev/null || true; printf '%s' "${*}"; tput sgr0 2>/dev/null || true; }
 else
-  b() { echo -n "${*}"; }
+  b() { printf '%s' "${*}"; }
 fi
 
 ## vrun <cmd> [args] - log timestamped command, then execute it
@@ -217,6 +228,19 @@ cleanup_perms() {
   #chown -R "${_uid}:${_gid}" "${SCRATCHPAD_DIR}/" 2>/dev/null || true   # In-case ${SCRATCHPAD_DIR} is outside repo   # Skipping: $ chown -v [...]   ...too noisy
 }
 
+## cleanup_scratchpad_on_exit - remove temp scratchpad on error/interrupt unless --keep
+cleanup_scratchpad_on_exit() {
+  [ "${SCRATCHPAD_CREATED}" = "true" ] || return 0
+  [ "${KEEP}" = "true" ] && return 0
+  [ -n "${SCRATCHPAD_DIR:-}" ] || return 0
+  [ -d "${SCRATCHPAD_DIR}" ] || return 0
+  if mountpoint -q "${SCRATCHPAD_DIR}" 2>/dev/null; then
+    warn "Scratchpad is a mountpoint, not removing: ${SCRATCHPAD_DIR}"
+    return 0
+  fi
+  rm -rf -- "${SCRATCHPAD_DIR}" 2>/dev/null || true
+}
+
 ## detect_container - return engine name if running in a container, else empty
 detect_container() {
   local _engine=
@@ -238,7 +262,8 @@ detect_container() {
   if [ -r /proc/1/environ ]; then
     _engine=$( tr '\0' '\n' < /proc/1/environ 2>/dev/null \
                   | sed -n 's/^container=//p' \
-                  | head -1 )
+                  | head -1 \
+                || true )
     if [ -n "${_engine}" ]; then
       echo "${_engine}"
       return
@@ -265,7 +290,7 @@ detect_apt_caching_proxy() {
 
   ## Use APT's configured proxy if set
   if [ -x /usr/bin/apt-config ]; then
-    _proxy=$( apt-config dump --format '%v%n' Acquire::http::Proxy )
+    _proxy=$( apt-config dump --format '%v%n' Acquire::http::Proxy 2>/dev/null || true )
     _proxy="${_proxy%/}"
     [[ "${_proxy}" == *:*:* ]] && _port="${_proxy##*:}"
     if [[ "${_port}" =~ ^[0-9]+$ ]]; then
@@ -338,7 +363,7 @@ create_image() {
     || debootstrap_log "$?"
 
   ## Going forwards, if we need to quit unmount and try and set permissions
-  trap 'cleanup_chroot "${SCRATCHPAD_DIR}"; cleanup_perms' EXIT
+  trap 'cleanup_chroot "${SCRATCHPAD_DIR}"; cleanup_scratchpad_on_exit; cleanup_perms' EXIT
   vrun mount -v -t proc proc      "${SCRATCHPAD_DIR}"/proc
   vrun mount -v --bind  /dev      "${SCRATCHPAD_DIR}"/dev
   ## /dev/pts #1 - Share the host's pty namespace
@@ -435,7 +460,11 @@ create_image() {
     rootfs_chroot apt-get --yes --quiet install "kali-desktop-${DESKTOP}" xorg xrdp
 
     point "Switching xrdp to use 3390/TCP"
-    vrun sed -i 's/^port=3389$/port=3390/' "${SCRATCHPAD_DIR}"/etc/xrdp/xrdp.ini
+    if grep -q '^port=3389$' "${SCRATCHPAD_DIR}"/etc/xrdp/xrdp.ini 2>/dev/null; then
+      vrun sed -i 's/^port=3389$/port=3390/' "${SCRATCHPAD_DIR}"/etc/xrdp/xrdp.ini
+    else
+      warn "Could not find 'port=3389' in ${SCRATCHPAD_DIR}/etc/xrdp/xrdp.ini; xrdp port not changed"
+    fi
   fi
 
   # shellcheck disable=SC2086  # ${PACKAGES} is intentionally word-split into multiple package names
@@ -488,8 +517,9 @@ rm -rfv /var/cache/apt/*.bin
 rm -rfv /var/cache/apt/archives/*
 rm -rfv /var/cache/debconf/*-old
 rm -rfv /var/cache/ldconfig/aux-cache
-rm -rfv /var/lib/apt/lists/*
 rm -rfv /var/lib/dpkg/*-old
+
+mkdir -p /var/lib/apt/lists/partial
 
 type fc-cache > /dev/null 2>&1 && fc-cache -frs
 history -c 2>/dev/null || true
@@ -525,7 +555,7 @@ history -c 2>/dev/null || true
   ## Unmount chroot before archiving
   cleanup_chroot "${SCRATCHPAD_DIR}"
   ## As we just unmounted, if we need to quit early, only need to-do permissions now
-  trap 'cleanup_perms' EXIT   # Alt: trap - EXIT
+  trap 'cleanup_scratchpad_on_exit; cleanup_perms' EXIT   # Alt: trap - EXIT
 }
 
 ## check_os - check the host
@@ -567,6 +597,7 @@ valid_hostname() {
 ## cleanup_chroot <SCRATCHPAD_DIR> - umount chroot
 cleanup_chroot() {
   local _r="${1}"
+  local _m=
   [ -n "${_r}" ] || return 0
 
   ## Reverse order of being mounted
@@ -589,10 +620,21 @@ default_toolset() {
 rootfs_chroot() {
   echo "[$( date -u +'%H:%M:%S' )] (chroot) ${PROJECT}:~${PROMPT} $( b "${*}" )"
 
-  DEBIAN_FRONTEND=noninteractive DEBCONF_NONINTERACTIVE_SEEN=true \
-    LC_ALL=C LANGUAGE=C LANG=C \
-    PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-    chroot "${SCRATCHPAD_DIR}" "${@}"
+  local _cmd_env=(
+    env
+    DEBIAN_FRONTEND=noninteractive
+    DEBCONF_NONINTERACTIVE_SEEN=true
+    LC_ALL=C
+    LANGUAGE=C
+    LANG=C
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  )
+  [ -n "${http_proxy:-}"  ] && _cmd_env+=( "http_proxy=${http_proxy}" )
+  [ -n "${https_proxy:-}" ] && _cmd_env+=( "https_proxy=${https_proxy}" )
+  [ -n "${ftp_proxy:-}"   ] && _cmd_env+=( "ftp_proxy=${ftp_proxy}" )
+  [ -n "${no_proxy:-}"    ] && _cmd_env+=( "no_proxy=${no_proxy}" )
+
+  "${_cmd_env[@]}" chroot "${SCRATCHPAD_DIR}" "${@}"
 }
 
 ## debootstrap_log <exit-code> - if debootstrap returned non-zero, tail its log and exit with the same code
@@ -675,11 +717,15 @@ while [ "${#}" -gt 0 ]; do
     -H|--hostname)         require_arg "${1}" "${2:-}"; KALI_HOSTNAME="${2}";        shift 2 ;;
     -k|--keep)             KEEP=true;                                                shift ;;
     -m|--mirror)           require_arg "${1}" "${2:-}"; BUILD_MIRROR="${2}";         shift 2 ;;
+    -n|--dry-run)          DRY_RUN=true;                                             shift ;;
+    --no-proxy)            NO_PROXY=true;                                            shift ;;
     -o|--output)           require_arg "${1}" "${2:-}"; OUT_DIR="${2}";              shift 2 ;;
     -P|--packages)         require_arg "${1}" "${2:-}"; PACKAGES="${PACKAGES} ${2}"; shift 2 ;;
     -T|--toolset)          require_arg "${1}" "${2:-}"; TOOLSET="${2}";              shift 2 ;;
     -x|--version)          require_arg "${1}" "${2:-}"; VERSION="${2}";              shift 2 ;;
-    *)                     fail "Unknown option: ${1}" ;;
+    --)                    shift; break ;;
+    -*)                    fail "Unknown option: ${1}" ;;
+    *)                     fail "Unexpected argument: ${1}" ;;
   esac
 done
 
@@ -752,15 +798,64 @@ valid_hostname "${KALI_HOSTNAME}" \
 in_list "${TOOLSET}" "${SUPPORTED_TOOLSETS}" \
   || fail_invalid -T "${TOOLSET}"
 
+## Need to be root
+if [ "$( id -u )" -ne 0 ]; then
+  PROMPT="$"
+  if [ "${DRY_RUN}" = "true" ]; then
+    warn "Not running as root (dry-run mode: continuing)"
+  else
+    fail "This script requires root privileges (use sudo, or --dry-run to inspect configuration)"
+  fi
+fi
+
 ## Host OS checks
-check_os
+if [ "${DRY_RUN}" != "true" ]; then
+  check_os
+fi
+
+## Preflight checks (fail early before build)
+preflight_checks() {
+  local _cmd=
+  local _missing=()
+
+  for _cmd in debootstrap chroot mount umount mountpoint tar sha512sum find sed awk cp mkdir rm; do
+    command -v "${_cmd}" >/dev/null 2>&1 || _missing+=( "${_cmd}" )
+  done
+
+  if [ "${#_missing[@]}" -gt 0 ]; then
+    fail "Missing required commands: ${_missing[*]}"
+  fi
+
+  if is_cross_build; then
+    local _qemu_arch=
+    case "${ARCH}" in
+      arm64) _qemu_arch=aarch64 ;;
+      amd64) _qemu_arch=x86_64 ;;
+      *)     fail "Unsure of cross-build architecture: ${HOST_ARCH} / ${ARCH}" ;;
+    esac
+    if ! find_qemu_static "${_qemu_arch}" >/dev/null 2>&1; then
+      fail "Cross-build needs qemu-${_qemu_arch} (install qemu-user-static or qemu-user/qemu-user-binfmt on the host)"
+    fi
+  fi
+
+  if [ -e "${OUT_DIR}" ] && [ ! -d "${OUT_DIR}" ]; then
+    fail "Output path exists but is not a directory: ${OUT_DIR}"
+  fi
+  if [ -d "${OUT_DIR}" ] && [ ! -w "${OUT_DIR}" ]; then
+    fail "Output directory is not writable: ${OUT_DIR}"
+  fi
+}
+
+if [ "${DRY_RUN}" != "true" ]; then
+  preflight_checks
+fi
 
 ## Attempt to detect well-known http caching proxies on localhost
 ##   ...only if user didn't override --mirror or if http_proxy environment variable is set
 ##   - [ -v http_proxy ]                  - isn't always supported (bash >= 4.2, ~2011?)
 ##   - [ -z ${http_proxy:-} ]             - doesn't behave if "$ http_proxy= ./build.sh" (will try detect, rather than empty the value)
 ##   - [ $( env | grep '^http_proxy=' ) ] - looks messy
-if [ "${BUILD_MIRROR%/}" = "${DEFAULT_BUILD_MIRROR%/}" ] && [ ! -v http_proxy ]; then
+if [ "${NO_PROXY}" != "true" ] && [ "${BUILD_MIRROR%/}" = "${DEFAULT_BUILD_MIRROR%/}" ] && [ ! -v http_proxy ]; then
   ## Use a proxy to speed up, if available
   DETECTED_CACHING_PROXY="$( detect_apt_caching_proxy )"
   if [ -n "${DETECTED_CACHING_PROXY}" ]; then
@@ -770,14 +865,6 @@ if [ "${BUILD_MIRROR%/}" = "${DEFAULT_BUILD_MIRROR%/}" ] && [ ! -v http_proxy ];
     export http_proxy="http://127.0.0.1:${_port}"
     unset _port _proxy
   fi
-fi
-
-## Need to be root
-if [ "$( id -u )" -ne 0 ]; then
-  PROMPT="$"
-  warn "This script requires certain privileges"
-  warn "Please consider running it using the root user"
-  echo ""
 fi
 
 # - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
@@ -825,6 +912,8 @@ if [ -n "${DETECTED_CACHING_PROXY}" ]; then
   point "Detected caching proxy $( b "${_proxy}" ) on port $( b "${_port}" )"
 elif [ -n "${http_proxy:-}" ]; then
   point "Using proxy via environment variable: $( b "http_proxy=${http_proxy}" )"
+elif [ "${NO_PROXY}" = "true" ]; then
+  point "$( b "Proxy detection disabled" ) (--no-proxy/NO_PROXY=true)"
 elif [ "${DEFAULT_BUILD_MIRROR%/}" != "${BUILD_MIRROR%/}" ]; then
   point "$( b "Skipping detecting" ) apt caching proxy (custom build-mirror)"
 else
@@ -833,17 +922,36 @@ fi
 } | kali_message "Kali ${PROJECT} ${PLATFORM}"
 unset _cross_build _env _virt _port _proxy
 
+if [ "${DRY_RUN}" = "true" ]; then
+  point "Dry-run mode: configuration validated, no build performed."
+  exit 0
+fi
+
 # - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
 #
 ## Build
 #
 
+## Prepare scratchpad (build working directory / chroot root)
+if [ -n "${SCRATCHPAD_DIR}" ]; then
+  vrun mkdir -pv "${SCRATCHPAD_DIR}"
+else
+  SCRATCHPAD_DIR="$( mktemp -d )"
+  SCRATCHPAD_CREATED="true"
+  point "Scratchpad created: ${SCRATCHPAD_DIR}"
+fi
+
 ## Prepare output directory
 vrun mkdir -pv "${OUT_DIR}/"
 
 ## Capture all output, stdout & stderror, from here on out into a file
 exec &> >( tee -a "${OUT_DIR}/${OUT_FILENAME}.log" )
+
+point "Build started: $( date -u +'%Y-%m-%dT%H:%M:%SZ' )"
+point "Script: ${BASH_SOURCE[0]}"
+point "Host: $( uname -a 2>/dev/null || true )"
+point "Selected: arch=${ARCH} branch=${BRANCH} desktop=${DESKTOP} toolset=${TOOLSET} version=${VERSION} mirror=${BUILD_MIRROR}"
 
 ## Do magic
 create_image
@@ -853,8 +961,13 @@ create_image
 ##   Skipping: $ tar -C "${SCRATCHPAD_DIR}"/ / --exclude=./ ...Due './' being added (e.g. $ tar -tvfj output/*tar.gz | sort -k 9 | head)
 ##   Without --numeric-owner it tar stores this host's account names, which would remap on extract
 #pushd "${OUT_DIR}/"; [...]; popd   # Not doing `vrun pushd`, due to vrun()'s `&` running in the background, so it would be in a throwaway subshell (aka noop)
+_tar_args=( --ignore-failed-read --xattrs --numeric-owner )
+if [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
+  _tar_args+=( "--mtime=@${SOURCE_DATE_EPOCH}" )
+fi
 ( cd "${SCRATCHPAD_DIR}/" \
-  && vrun tar --ignore-failed-read --xattrs --numeric-owner -czf "${OUT_DIR}/${OUT_FILENAME}" ./ )
+  && vrun tar "${_tar_args[@]}" -czf "${OUT_DIR}/${OUT_FILENAME}" ./ )
+unset _tar_args
 
 if [ "${KEEP}" != "true" ]; then
   ## Contents first as it may be bind-mount, thus the directory is busy
@@ -876,6 +989,9 @@ fi
 #
 ## Finish
 #
+
+_elapsed=$(( $( date +%s ) - START_TIME ))
+point "Build finished in ${_elapsed}s"
 
 cat << EOF
 ..............

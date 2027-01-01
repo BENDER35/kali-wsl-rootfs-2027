@@ -2,6 +2,8 @@
 
 _Kali Linux Windows Subsystem for Linux (WSL) rootfs tarball builder, via `debootstrap`._
 
+> **Español:** [README.es.md](./README.es.md) · [Guía didáctica](./docs/GUIA-DIDACTICA.es.md) · [Didactic guide](./docs/DIDACTIC-GUIDE.en.md)
+
 These are the same [build-scripts](https://gitlab.com/kalilinux/build-scripts) that the [Kali team](https://www.kali.org/) uses to generate the official Kali Linux WSL rootfs (`*.wsl`/`*.tar.gz`), found on [kali.org/get-kali/](https://www.kali.org/get-kali/), as well as the [Kali Linux Windows App](https://www.microsoft.com/store/apps/9PKR34TNCV07) (`*.appx`).
 
 This is the first "part" of the WSL, which creates the rootfs as a `*.wsl` file (a renamed gzipped tarball with metadata included, so `wsl --import` still accepts the legacy format, `*.tar.gz`). Microsoft added this distribution and installation method in [November 2024](https://devblogs.microsoft.com/commandline/whats-new-in-the-windows-subsystem-for-linux-in-november-2024/) ([WSL v2.4.4](https://github.com/microsoft/WSL/releases/tag/2.4.4)+), so on an up-to-date Windows you can install it by double-clicking the `*.wsl` output file.
@@ -147,9 +149,12 @@ Build options:
                                Supported: kali-rolling kali-dev kali-last-snapshot
   -k, --keep                   Keep intermediary build artifacts
   -m, --mirror URL             Mirror used to build the rootfs (default: http://http.kali.org/kali)
+      --no-proxy               Disable automatic apt caching proxy detection
+  -n, --dry-run                Show resolved configuration and exit (no build)
   -o, --output DIR             Output directory (default: /home/kali/kali-wsl-rootfs/output)
   -x, --version VERSION        What to name the rootfs release as (default: rolling)
   -h, --help                   Show this help and exit
+      --                       End of options
 
 WSL options:
   -D, --desktop DESKTOP        Desktop environment installed in the rootfs (default: none)
@@ -162,16 +167,20 @@ WSL options:
 Apt caching proxy:
   Auto-detected: localhost:3142 (apt-cacher-ng), localhost:8000 (squid-deb-proxy).
   If detected and http_proxy is not set, http_proxy is exported automatically.
+  Use --no-proxy (or NO_PROXY=true) to disable detection.
 
 Supported environment variables:
   http_proxy  HTTP proxy URL, see README.md for details
   DEBUG       Print extra debug output
+  DRY_RUN     Show resolved configuration and exit (true/false)
+  NO_PROXY    Disable automatic proxy detection (true/false)
   Any --flag value can be pre-set via its env var (e.g. ARCH, BUILD_MIRROR, OUT_DIR)
 
 Examples:
   build.sh
   build.sh --branch kali-rolling --arch arm64
   build.sh -b kali-dev -a amd64 -T headless -D xfce
+  build.sh --dry-run --arch arm64 --desktop xfce
 ```
 
 _NOTE: Three flags do not share their variable's name: `--mirror` is `BUILD_MIRROR`, `--hostname` is `KALI_HOSTNAME` (bash already sets `HOSTNAME`) and `--output` is `OUT_DIR`. Every other flag is its own name, upper-cased (e.g. `--branch` is `BRANCH`)._
